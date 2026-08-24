@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-types/
+*.tsbuildinfo
+.env
+.env.local
+.env.*.local
+.vercel/
+.DS_Store
+*.log
+.turbo/
+coverage/
+playwright-report/
+test-results/

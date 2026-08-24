@@ -2,6 +2,8 @@
 
 Reusable Vite + React + TS + Supabase scaffold for the dashboards we deploy per done-for-you client. Cloned into `Clients OS/<client>/Dashboard/` when a client wants one.
 
+> **New to this and setting one up yourself?** Start with [`CLAUDE_CODE_SETUP_PROMPT.md`](CLAUDE_CODE_SETUP_PROMPT.md) — paste that prompt into Claude Code and it will walk you through the entire build interactively, step by step. The full written guide it follows is [`SETUP_SOP.md`](SETUP_SOP.md).
+
 > **Spec:** see [`requirements.md`](requirements.md) (the WHAT) and [`BUILD_SOP.md`](BUILD_SOP.md) (the HOW). The scaffold below implements the foundations from those docs.
 
 ## What's in here
@@ -70,7 +72,7 @@ supabase/
    - SQL editor →
      ```sql
      insert into team_members (auth_user_id, name, email, role)
-     values ('<auth-user-id>', 'Dudley', 'dudley@socialprofits.io', 'admin');
+     values ('<auth-user-id>', 'Your Name', 'you@example.com', 'admin');
      ```
 6. **Run dev server:**
    ```bash
@@ -99,10 +101,10 @@ Once Supabase keys are in `.env.local` and `supabase db push` succeeds:
 1. Create admin user → log in → verify all tabs render with empty states
 2. Wire `calendly-sync` end-to-end (pull invitees, upsert leads + bookings)
 3. Wire `stripe-sync` end-to-end (match leads by email, upsert payments)
-4. Backfill Property Hussle data with `since=` parameter on each sync
+4. Backfill the client's historical data with `since=` parameter on each sync
 5. Layer remaining sources: Whop, PIM, Meta Ads, Google Ads, YouTube, Close
 6. Build out per-tab content (Overview filters first, then Closers/Setters, then Ads/YouTube, then CRM/Commissions/Financials)
 7. Wire webhook endpoints (Typeform, Deal Form, EOD)
 8. Vercel deploy → custom domain → smoke test
 
-Don't try to do all this in one go. Wire one source at a time, verify Property Hussle's real data flows correctly, then move to the next.
+Don't try to do all this in one go. Wire one source at a time, verify the real data flows correctly, then move to the next.

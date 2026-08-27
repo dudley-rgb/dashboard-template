@@ -6,7 +6,9 @@ Read this top-to-bottom before writing any code. Then work through it sequential
 
 > **Companion doc:** [`requirements.md`](requirements.md) is the WHAT spec (every tab, every metric, every formula). This doc is the HOW spec (build order, code patterns, deployment, per-client onboarding).
 >
-> **Scope note:** this SOP is ONLY about building the dashboard itself (the Vite/React app + Supabase backend + data ingestion INTO Supabase). It does NOT cover Slack notifications, PandaDoc contract sends, Kit email triggers, or other operational automations — those are separate n8n workflows documented under `playbook/03-automations/per-automation/`. The dashboard and those automations may listen to the same source events (e.g. a Stripe payment), but they're independent systems wired in parallel.
+> **Scope note:** this SOP is ONLY about building the dashboard itself (the Vite/React app + Supabase backend + data ingestion INTO Supabase). It does NOT cover Slack notifications, contract sends, email-sequence triggers, or other operational automations — those are separate automation-layer workflows (e.g. n8n) documented under `playbook/03-automations/per-automation/`. The dashboard and those automations may listen to the same source events (e.g. a payment), but they're independent systems wired in parallel.
+>
+> **Updated 2026-08-27** against the real, current state of the first production build (Property Hussle). The original 2026-05-05 version significantly undersold what the template now needs to support — this version reflects months of live iteration.
 
 ---
 
@@ -18,15 +20,17 @@ Read this top-to-bottom before writing any code. Then work through it sequential
 4. [Repository setup (one-time per client)](#4-repository-setup-one-time-per-client)
 5. [Supabase project + schema](#5-supabase-project--schema)
 6. [Authentication + role-based permissions](#6-authentication--role-based-permissions)
-7. [Data ingestion — API polling jobs](#7-data-ingestion--api-polling-jobs)
-8. [Data ingestion — webhook endpoints](#8-data-ingestion--webhook-endpoints)
-9. [Building the 12 dashboard tabs](#9-building-the-12-dashboard-tabs)
-10. [Cross-cutting features](#10-cross-cutting-features)
-11. [VAT, currency, and commission math](#11-vat-currency-and-commission-math)
-12. [Testing the build](#12-testing-the-build)
-13. [Deployment to Vercel](#13-deployment-to-vercel)
-14. [Per-client onboarding (after template is built)](#14-per-client-onboarding-after-template-is-built)
-15. [Ongoing maintenance](#15-ongoing-maintenance)
+7. [Data ingestion — webhook endpoints (the primary path)](#7-data-ingestion--webhook-endpoints-the-primary-path)
+8. [Data ingestion — scheduled polling jobs](#8-data-ingestion--scheduled-polling-jobs)
+9. [Onboarding scripts — backfill, import, provisioning](#9-onboarding-scripts--backfill-import-provisioning)
+10. [Building the dashboard tabs](#10-building-the-dashboard-tabs)
+11. [Cross-cutting features](#11-cross-cutting-features)
+12. [VAT, currency, and commission math](#12-vat-currency-and-commission-math)
+13. [Performance: security definer vs. RLS on hot-path RPCs](#13-performance-security-definer-vs-rls-on-hot-path-rpcs)
+14. [Testing the build](#14-testing-the-build)
+15. [Deployment to Vercel](#15-deployment-to-vercel)
+16. [Per-client onboarding (after template is built)](#16-per-client-onboarding-after-template-is-built)
+17. [Ongoing maintenance](#17-ongoing-maintenance)
 
 ---
 
@@ -35,12 +39,12 @@ Read this top-to-bottom before writing any code. Then work through it sequential
 ### The business
 
 Scaling Offers is a done-for-you agency that builds + operates marketing/sales engines for coaches and course creators. Every client gets:
-- A funnel (VSL, webinar, or DM-led)
+- A funnel (VSL, webinar, or DM-led — often more than one running at once)
 - A sales team (closers, phone setters, DM setters)
 - Email sequences, ads, content production
 - **A custom dashboard** — what you're building
 
-The dashboard is the operational nerve centre for the engagement. Sales team uses it daily, Dudley uses it to track every client's performance, the client themselves uses it to see how things are going.
+The dashboard is the operational nerve centre for the engagement. Sales team uses it daily, Dudley uses it to track every client's performance, the client themselves uses it to see how things are going, and closers use it as their own personal pacing tool.
 
 ### Why per-client (not multi-tenant)
 
@@ -54,37 +58,41 @@ So the build is: **build the template once, clone per client.**
 
 ### What you build vs. what's already done
 
-You're building **the template** (the Vite/React/TS app + Supabase schema + Edge Functions for data ingestion). After the template works for one client (Property Hussle is the test client), per-client deployment is roughly a 1-2 week task.
+You're building **the template** (the Vite/React/TS app + Supabase schema + Edge Functions for data ingestion). The template has now been proven and heavily extended against one real client (Property Hussle) over several months — treat this document, not the original day-one scaffold, as the baseline for a new client build.
 
-The Slack notifications, PandaDoc contract sends, Kit email triggers, and other operational automations are SEPARATE n8n workflows that someone else builds in parallel. They listen to the same source events but they're not your concern here.
+The Slack notifications, contract sends, email-sequence triggers, and other operational automations are SEPARATE automation-layer workflows that someone else builds in parallel. They listen to the same source events but they're not your concern here.
 
 ---
 
 ## 2. Architecture at a glance
 
 ```
-┌─ External systems (read by the dashboard) ─────────────────┐
-│                                                              │
-│  Calendly · Stripe · Whop · PayItMonthly · Meta Ads ·       │
-│  Google Ads · YouTube · Close (CRM) · Typeform              │
-│                                                              │
-└─────────────────────────────┬────────────────────────────────┘
+┌─ External systems ──────────────────────────────────────────┐
+│  Booking platform · Card processor · Alt processor ·        │
+│  Financing/instalment processor · Meta/Google Ads ·          │
+│  Video platform · CRM · Lead-capture forms · Webinar         │
+│  platform (via automation relay)                             │
+└─────────────────────────────┬─────────────────────────────────┘
                               │
               ┌───────────────┴────────────────┐
               │                                │
               ▼                                ▼
-┌─ Supabase Edge Functions ─┐  ┌─ Supabase Edge Functions ──┐
-│  Scheduled API polling     │  │  Webhook ENDPOINTS         │
-│  (every 5 min – daily)     │  │  (for events that          │
-│  → Authoritative data sync │  │   originate in OUR forms)  │
-│  → Reconciliation          │  │  → Typeform, Deal Form,    │
-│                            │  │    EOD forms write here    │
-└───────────────┬────────────┘  └─────────────┬──────────────┘
-                │                              │
-                └──────────────┬───────────────┘
+┌─ Webhook endpoints (PRIMARY path) ─┐  ┌─ Scheduled polling jobs ───┐
+│  Real-time, writes data directly    │  │  Only for sources with no  │
+│  on every event: booking platform,  │  │  usable webhook, or whose  │
+│  card/alt processors, every form    │  │  data is inherently a      │
+│  the client owns, webinar milestone │  │  periodic snapshot: ad     │
+│  events, page-view/split-test       │  │  spend, view counts, CRM   │
+│  beacon                             │  │  call activity, financing  │
+│                                     │  │  processor                │
+└───────────────┬─────────────────────┘  └─────────────┬──────────────┘
+                │                                      │
+                └──────────────┬───────────────────────┘
                                ▼
               ┌─── Supabase Postgres ────────────────┐
-              │   (per-client project)               │
+              │   (per-client project, RLS + a       │
+              │   handful of security-definer RPCs   │
+              │   on the hot paths)                  │
               └────────────────┬─────────────────────┘
                                ▼
               ┌─── Dashboard frontend ───────────────┐
@@ -93,27 +101,28 @@ The Slack notifications, PandaDoc contract sends, Kit email triggers, and other 
               └──────────────────────────────────────┘
 ```
 
-> **Out of scope for the dashboard build (lives in n8n separately):** Slack notifications when bookings/payments/etc. happen, PandaDoc contract sends on deal close, Kit email sequence triggers, Skool/Circle invites. Those are n8n workflows that listen to the SAME source events but fire actions instead of writing dashboard data. They're documented in `playbook/03-automations/per-automation/` — not here.
+> **Out of scope for the dashboard build (lives in the automation layer separately):** Slack notifications, contract sends, email-sequence triggers, community invites. Those listen to the SAME source events but fire actions instead of writing dashboard data. Documented in `playbook/03-automations/per-automation/` — not here.
 
-### How dashboard data gets in
+### How dashboard data gets in — corrected mental model
 
-Two paths, both writing to Supabase:
+The original scaffold assumed every source needed both a webhook (for actions) and a companion poll (for the data write). **That's wrong for most sources.** In practice:
 
-**1. Scheduled API polling** (Supabase Edge Functions on a cron) — for external systems with APIs:
-- Calendly bookings → `bookings` table (every 5 min)
-- Stripe / Whop / PIM payments → `payments` table (every 5 min)
-- Meta ad spend → `ad_metrics` table (hourly / daily)
-- Google ad spend → `ad_metrics` table (daily)
-- YouTube views → `youtube_metrics` table (daily)
-- Close CRM leads + activity → `leads`, `call_activity` tables (every 15 min)
+**1. Webhooks write data directly, in real time — this is the primary path**, for every source that offers a reliable, complete webhook:
+- Booking platform bookings/cancellations/no-shows → `bookings` table, in real time
+- Card/alt processor payments/refunds → `payments` table, in real time
+- Every form the client owns (lead capture, deal form, EOD reports, post-close onboarding survey) → their respective tables, in real time — there's no upstream API to reconcile against, the webhook payload IS the data
+- Webinar milestone events (registered/joined/reached-X-minutes), typically relayed through an automation layer since most webinar platforms don't expose per-milestone webhooks natively → `webinar_attendance`
+- Landing-page views and split-test click assignment → `page_views` / `split_test_assignments`, via a public no-auth beacon endpoint
 
-**2. Webhook ENDPOINTS** (Supabase Edge Functions, HTTP-triggered) — for events that originate in OUR forms (no upstream API to poll):
-- Typeform lead form submission → `leads` table (upsert by email/phone)
-- WebinarJam custom opt-in → `leads` table
-- Deal Form submission → `deals` table + `leads` upsert
-- EOD form submission → `eod_reports` table
+**2. Scheduled polling** (cron-triggered Edge Functions), reserved for sources that genuinely need it:
+- Ad platforms (Meta/Google) — daily, over a rolling multi-day window, because ad platforms keep revising attribution for ~72h after the fact; a webhook could never tell you "final"
+- Video platform stats — daily; view counts are a periodic snapshot, not an event stream
+- CRM call activity — daily, plus an on-demand "sync now" button using the identical code path; call activity is read from the CRM's own reporting, not pushed to you
+- Financing/instalment-style processors — every few minutes; **some of these have no webhook system at all**, polling is the only option
 
-**Why both paths:** API polling is the authoritative backbone — it catches every event on the next scheduled run, even if a webhook missed. Webhook endpoints handle our internal-form events that have no external API. Reconciliation is idempotent (re-running produces the same state).
+**Don't scaffold a dead polling job "just in case" a webhook might miss something.** If a source has a solid webhook, build the webhook and stop there. A parallel poll for the same data that never actually gets registered on a cron is worse than not building it — it looks live, isn't, and misleads the next developer who reads it. (This exact thing happened on the reference build: two "sync" functions were written per the original spec, then left with their actual data-writing code commented out once the real webhooks proved sufficient, and never wired to a cron. If you're not going to schedule it, delete it — don't leave dead scaffolding that reads as a real integration.)
+
+**Idempotency, both paths:** every writer upserts on a natural external key (see §5 tables for the specific key per table). Never insert blindly.
 
 ---
 
@@ -126,12 +135,12 @@ Two paths, both writing to Supabase:
 | Language | TypeScript | Type safety + better IDE support |
 | Component library | shadcn/ui | Composable, owned components, no vendor lock-in |
 | Styling | Tailwind CSS | Comes with shadcn |
-| State | TanStack Query (React Query) | Server-state management with caching |
+| State | TanStack Query (React Query) | Server-state management with caching; establish a consistent cache-invalidation convention early (see §11) |
 | Charts | Recharts | Standard, plays well with shadcn |
 | Forms | React Hook Form + Zod | Type-safe forms |
 | Routing | React Router v6 | Standard |
 | Backend | Supabase | Postgres + Auth + Edge Functions + Storage in one |
-| Auth | Supabase Auth | Built into Supabase, role-based via JWT claims |
+| Auth | Supabase Auth | Magic link, no password — see §6 |
 | Deployment | Vercel | One-click GitHub integration |
 | Source control | GitHub | One repo per client |
 
@@ -174,6 +183,7 @@ dist/
 .env.*.local
 .vercel/
 .DS_Store
+supabase/.temp/
 ```
 
 ### `package.json` scripts the template should have
@@ -200,7 +210,7 @@ dist/
 
 1. Log in to Supabase → New Project
 2. Name it `<client-slug>-dashboard`
-3. Pick a region close to where the team operates (UK clients → London, US → us-east-1)
+3. Pick a region close to where the team operates
 4. Save the project URL + anon key + service role key to `Clients OS/<client>/.env`
 
 ### Database schema
@@ -208,230 +218,204 @@ dist/
 Use Supabase migrations — never edit the schema in the UI directly.
 
 ```bash
-# In the dashboard repo:
 supabase init
 supabase link --project-ref <project-ref>
-
-# Create your first migration:
 supabase migration new initial_schema
 # Edit the generated .sql file, then:
 supabase db push
 ```
 
-### Required tables
+### Core tables
 
-(Names are descriptive — name them as you see fit, but the shapes are required.)
-
-#### `leads`
-The atomic record. Identified by email or phone.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | Auto |
-| `email` | text | indexed |
-| `phone` | text | indexed |
-| `first_name` | text | |
-| `last_name` | text | |
-| `lead_utm_source` | text | First-touch UTMs |
-| `lead_utm_medium` | text | |
-| `lead_utm_campaign` | text | |
-| `lead_utm_content` | text | |
-| `lead_utm_term` | text | |
-| `source_form` | text | `typeform_organic` / `typeform_paid` / `webinar_register` / `dm_book` |
-| `budget_band` | text | `<1k` / `1k-2k` / `2k-4k` / `4k-7k` / `7k-10k` / `10k+` |
-| `qualified` | boolean | computed: budget ≥ £1K |
-| `premium` | boolean | computed: budget ≥ £2K |
-| `created_at` | timestamptz | |
-| `updated_at` | timestamptz | |
-| `close_lead_id` | text | external ID in Close |
-
-**Critical:** when a Typeform partial becomes a full submission, UPDATE the same row (match on email or phone), don't insert.
-
-#### `bookings`
-One lead → many bookings.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | |
-| `lead_id` | uuid (fk → leads) | |
-| `calendly_event_id` | text | from Calendly |
-| `event_type` | text | `application_call` / `application_call_ig` / `application_call_ps` |
-| `booked_at` | timestamptz | |
-| `scheduled_for` | timestamptz | the actual call time |
-| `cancelled_at` | timestamptz null | |
-| `no_show_at` | timestamptz null | when Calendly flagged it |
-| `closer_id` | uuid (fk → team_members) null | |
-| `setter_id` | uuid (fk → team_members) null | from booking_utm_campaign |
-| `booking_utm_source` | text | DIFFERENT from lead UTMs — captured at booking time |
-| `booking_utm_medium` | text | |
-| `booking_utm_campaign` | text | |
-| `booking_utm_content` | text | |
-
-**State derivation:** the `state` (Cancelled / No Show / Deal / Live) is COMPUTED at query time, not stored. See the SQL view in [§9.1](#91-overview).
-
-#### `payments`
-Every payment from every processor.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | |
-| `lead_id` | uuid (fk → leads) | matched on email/phone |
-| `processor` | text | `stripe` / `whop` / `pim` / `manual` |
-| `processor_payment_id` | text | external ID |
-| `total_amount` | numeric | gross charged |
-| `net_amount` | numeric | after processor fees (from processor) |
-| `currency` | text | `GBP` / `USD` |
-| `paid_at` | timestamptz | |
-| `closer_id` | uuid (fk → team_members) null | inherited from matched lead's last booking |
-| `setter_id` | uuid (fk → team_members) null | same |
-| `created_at` | timestamptz | |
-
-#### `deals`
-A deal is created when the Deal Form is submitted by a closer.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | |
-| `lead_id` | uuid (fk → leads) | |
-| `booking_id` | uuid (fk → bookings) null | the booking that closed |
-| `program` | text | what they bought |
-| `total_contract_value` | numeric | |
-| `currency` | text | |
-| `payment_plan` | jsonb | `[{ due_date, amount, status }, ...]` |
-| `status` | text | `on_track` / `behind` / `completed` / `written_off` |
-| `closed_at` | timestamptz | when Deal Form submitted |
-| `closer_id` | uuid (fk → team_members) | |
-| `setter_id` | uuid (fk → team_members) null | |
-
-#### `failed_payments`
-Failed Stripe/Whop charges.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | |
-| `deal_id` | uuid (fk → deals) | |
-| `lead_id` | uuid (fk → leads) | denormalised for query speed |
-| `processor` | text | `stripe` / `whop` |
-| `attempted_amount` | numeric | |
-| `failure_reason` | text | from processor |
-| `attempt_number` | int | |
-| `failed_at` | timestamptz | |
-| `status` | text | `outstanding` / `resolved` / `written_off` |
-| `resolved_at` | timestamptz null | |
+(Names are descriptive — name them as you see fit, but the shapes below reflect what a mature build actually needed, not just the day-one minimum.)
 
 #### `team_members`
-Closers, setters, managers, admins.
 
 | Column | Type | Notes |
 |---|---|---|
 | `id` | uuid (pk) | |
-| `auth_user_id` | uuid (fk → auth.users) | Supabase auth |
-| `name` | text | |
-| `email` | text | |
-| `role` | text | `admin` / `manager` / `sales_team` / `closer` / `phone_setter` / `dm_setter` |
-| `status` | text | `active` / `inactive` |
+| `auth_user_id` | uuid unique (fk → auth.users) | |
+| `name`, `email` (unique) | text | |
+| `role` | text check(`admin`,`manager`,`sales_team`,`closer`,`phone_setter`,`dm_setter`) | |
+| `status` | text default `active` check(`active`,`inactive`) | inactive blocks login, preserves history |
 | `joined_at` | timestamptz | |
-| `commission_rate` | numeric | overrides default if set |
-| `calendly_utm_link` | text | their per-setter UTM-tagged Calendly link |
+| `commission_rate` | numeric | legacy escape hatch — real rates live in the commission RPC, not per-row |
+| `close_user_id` (or equivalent) | text | external CRM user id, if the client uses a CRM dialer |
+| `avatar_url` | text | self-upload, via a storage bucket |
+| `timezone` | text default a sensible client-timezone default | |
+
+Guard self-updates at the database level (a trigger, not just RLS) to only `avatar_url`/`timezone` — someone PATCHing their own row to `role: 'admin'` should be blocked by the trigger itself, since RLS alone can still be bypassed by a crafted column-level request.
 
 #### `tab_permissions`
-Per-user tab access.
 
 | Column | Type | Notes |
 |---|---|---|
-| `team_member_id` | uuid (fk) | |
-| `tab_key` | text | e.g. `overview` / `closers` / `payments` |
-| `granted` | boolean | default true |
+| `team_member_id`, `tab_key` | composite pk | |
+| `granted` | boolean default true | |
+
+Grant sensible per-role defaults **atomically**, via an `AFTER INSERT OR UPDATE OF role` trigger — not a separate client-side call after the team-member insert. A two-call, non-transactional grant is a real bug class: if the second call fails, that person is silently left with zero tab access.
+
+#### `leads`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id`, `email`, `phone` | | indexed; partial unique indexes so a collision on one field doesn't fail an update that's correcting the other |
+| `first_name`, `last_name` | | |
+| `lead_utm_source/medium/campaign/content/term` | text | first-touch UTMs |
+| `source_form` | text | which funnel/form this lead entered through |
+| `budget_band` | text | |
+| `qualified`, `premium` | boolean | computed from `budget_band` vs. configured thresholds |
+| `close_lead_id` (or equivalent CRM id) | text | |
+| `landed_at`, `submitted_at` | timestamptz | partial vs. full form submit |
+| `associated_lead_id` | uuid (fk → leads) | related-lead linkage (see requirements.md §Data Model) |
+| `lead_campaign_id` | text | stable ad-platform campaign id, captured as a plain query param, separate from any UTM field |
+| `ads_attribution_override` | boolean default false | manual "count this as ads, even though it looks organic" flag — never used for per-ad breakdown, only blended/aggregate ROAS |
+| `raw_typeform_answers` (or equivalent) | jsonb | catch-all for every form answer verbatim, so an unrecognized/new question isn't silently dropped |
+| `created_at`, `updated_at` | | |
+
+**Critical:** when a partial becomes a full submission, UPDATE the same row (match on email or phone), don't insert. Match phone on the normalized national significant number, not exact string.
+
+#### `lead_touchpoints`
+
+Append-only journey log — separate from the mutable `leads` row.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | | |
+| `lead_id` | fk → leads | |
+| `source` | text check(form/booking/webinar/etc.) | |
+| `source_form`, `form_id`, `external_id` | | |
+| `occurred_at` | timestamptz | |
+| `utm_source/medium/campaign/content/term` | | snapshot at the time of this touch |
+| `raw_answers` | jsonb | |
+| unique | `(source, external_id)` | |
+
+Every touch gets its own permanent row here, in addition to updating the current-state `leads` row. This is what powers a lead's full journey timeline (see Calendar tab) and protects attribution history from a bug in the current-state overwrite logic.
+
+#### `bookings`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | | |
+| `lead_id` | fk → leads, not null | |
+| `calendly_event_id` (or platform equivalent) | unique | |
+| `event_type` | text | booking-platform event type slug — see §7 for classification |
+| `booked_at`, `scheduled_for` | timestamptz | |
+| `cancelled_at`, `no_show_at` | timestamptz null | |
+| `cancellation_reason`, `cancelled_by` | text | |
+| `closer_id`, `setter_id` | fk → team_members null | |
+| `booking_utm_source/medium/campaign/content` | | captured at booking time — see requirements.md for the last-click carve-out around setter links |
+| `fathom_call_id`, `fathom_recording_url`, `call_summary`, `call_objections`, `call_outcome_reason` | (if the client uses a call-recording/note platform) | optional, powers the Calendar tab's lead-profile drill-down |
+
+**State is derived at query time** (Cancelled / No Show / Deal / Live / Upcoming), never stored — see requirements.md §Booked Call State Machine.
+
+#### `payments`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | | |
+| `lead_id` | fk → leads | matched on email/phone |
+| `processor` | text check(each configured processor, plus `manual`) | |
+| `processor_payment_id` | | unique with `processor` |
+| `total_amount` | numeric | gross charged |
+| `net_amount` | numeric | after processor fees, from the processor |
+| `currency` default base currency | | |
+| `paid_at` | timestamptz | |
+| `closer_id`, `setter_id` | fk → team_members null | |
+| `setter_role` | text default `setter` check(`setter`,`triage_setter`) | drives the commission rate — see requirements.md §Commissions |
+| `paid_in_full` | boolean default false | commission-base override |
+| `refunded_amount` numeric default 0, `refunded_at` | | |
+| `is_low_ticket` | boolean default false | if the client runs a low-ticket order-bump offer |
+| `paid_at_edited_manually` | boolean default false | check this before letting an automated sync overwrite a manually corrected paid_at |
+| `customer_email/name/phone` | | denormalised for matching/display |
+
+**On delete:** hard-delete the row and record `(processor, processor_payment_id)` in a companion `payment_exclusions` table, checked by every sync/webhook writer before it upserts — this is the reliable way to keep a manually-deleted payment from silently reappearing on the next sync. Given hard-delete-plus-exclusion is the real deletion mechanism, don't also build a parallel `hidden`-flag-plus-RLS-filter system on top of it — pick one, and make every reader/writer agree on which.
+
+#### `deals`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id`, `lead_id`, `booking_id` (null) | | |
+| `program`, `total_contract_value`, `currency` | | |
+| `payment_plan` | jsonb `[{due_date, amount, status}, ...]` | |
+| `status` | text default `on_track` check(`on_track`,`behind`,`completed`,`written_off`) | note: in practice this can stay `on_track` on every row if status is fully derived elsewhere for display — decide once whether this column is authoritative or just a legacy field, don't let two different derivation paths disagree |
+| `closed_at`, `closer_id` (not null), `setter_id` | | |
+| `enrolment_date`, `client_expectations`, `closing_angle`, `client_source`, `payment_methods` (text[]) | | free-text/multi-select sales context fields |
+| `customer_email/name/phone` | | denormalised |
+
+#### `failed_payments`
+
+Unchanged shape from the original scaffold: id, deal_id, lead_id, processor, attempted_amount, failure_reason, attempt_number, failed_at, status, resolved_at. Build when the account's payment-recovery volume justifies it — see requirements.md §Failed Payments.
 
 #### `eod_reports`
-Submitted by closers / setters / DM setters.
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | |
-| `team_member_id` | uuid (fk) | |
-| `role` | text | which form they filled |
-| `report_date` | date | |
-| `payload` | jsonb | flexible — fields differ per role |
-| `submitted_at` | timestamptz | |
+id, team_member_id, role, report_date, `payload` jsonb (flexible — fields differ per role and change over time, don't hardcode columns per role), submitted_at. Unique on `(team_member_id, report_date)` — resubmission updates in place.
 
 #### `ad_metrics`
-Daily aggregates from Meta + Google Ads.
+
+id, `platform`, `campaign_id`, `campaign_name`, `ad_set_id`, `ad_set_name`, `ad_id`, `ad_name`, `date`, `spend`, `impressions`, `reach`, `results`, `cost_per_result`. **Real unique constraint on `(platform, ad_id, date)`** from day one — don't rely on app-level idempotency alone, a constraint is cheap insurance.
+
+#### `financials_spend_adjustments`
+
+id, `adjustment_date`, `amount`, `reason`, `created_at`. Read **only** by the Financials Hub query — never joined into `ad_metrics` itself, and never read by Ads Tracking, the Webinar Funnel, per-closer ROAS, or CAC anywhere else. See requirements.md §Financials Hub for why this isolation matters.
+
+#### `youtube_metrics` (or equivalent per video platform)
+
+id, video_id, video_title, date, views, published_at. Unique on `(video_id, date)`.
+
+#### `webinar_attendance`
 
 | Column | Type | Notes |
 |---|---|---|
-| `id` | uuid (pk) | |
-| `platform` | text | `meta` / `google` |
-| `campaign_id` | text | |
-| `campaign_name` | text | |
-| `ad_set_id` | text | |
-| `ad_set_name` | text | |
-| `ad_id` | text | |
-| `ad_name` | text | |
-| `date` | date | |
-| `spend` | numeric | |
-| `impressions` | int | |
-| `reach` | int | |
-| `results` | int | |
-| `cost_per_result` | numeric | |
+| `id`, `lead_id`, `email` (not null) | | |
+| `webinar_id` (e.g. `zoom_webinar_id`) | text | identifies the recurring webinar template |
+| `webinar_date` | timestamptz | disambiguates the actual scheduled occurrence — needed because the template id alone isn't enough |
+| `registered_at`, `joined_at` | timestamptz | |
+| `reached_[milestone]_at` | timestamptz, one per tracked duration milestone | |
+| unique | `(webinar_id, email)` | |
 
-UNIQUE constraint on (platform, ad_id, date).
+RLS: select-only for active team members. Writes happen exclusively through the service-role webhook — there is deliberately no `authenticated`-role insert policy, so a manual backfill would need the service-role key, not a signed-in session. (There's currently no built-in CSV-import UI for this table — see requirements.md §Webinar Funnel.)
 
-#### `youtube_metrics`
-Daily aggregates from YouTube.
+#### `split_tests` / `split_test_variants` / `split_test_assignments`
 
-| Column | Type | Notes |
+| Table | Key columns |
+|---|---|
+| `split_tests` | id, name, slug (unique), funnel, webinar_date, status (active/paused/complete) |
+| `split_test_variants` | id, test_id, variant_key, label, destination_url, weight, sort_order — unique on `(test_id, variant_key)` |
+| `split_test_assignments` | id, test_id, variant_key, visitor_id, assigned_at, referrer, utm_source/medium/campaign/content/term |
+
+Keep the variant identity (`landing_variant`/`split_test_slug` on `page_views`) separate from UTM fields carrying real ad-platform IDs — don't overload `utm_content`/`utm_term` for both purposes, they need to vary independently.
+
+#### `closer_monthly_goals` / `closer_personal_goals` / `closer_habit_ticks` / `closer_work_schedule`
+
+Powers the My Dashboard / goal-pacing tab — a real, fully-built feature, not a stub. Build it if the client's sales team wants personal pacing; skip it if not, but if you build it, build the whole set together (they're tightly coupled):
+
+| Table | Key columns | RLS shape |
 |---|---|---|
-| `id` | uuid (pk) | |
-| `video_id` | text | |
-| `video_title` | text | |
-| `date` | date | |
-| `views` | int | |
-| `published_at` | timestamptz | |
-
-UNIQUE constraint on (video_id, date).
-
-#### `expenses`
-For Financials Hub — fixed + variable expenses.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | |
-| `category` | text | `software` / `staff` / `variable` |
-| `description` | text | |
-| `amount` | numeric | |
-| `currency` | text | |
-| `month` | date | first of month |
-| `is_recurring` | boolean | true = appears every month until disabled |
+| `closer_monthly_goals` | team_member_id, month (first-of-month), cash_goal, close_rate_goal, show_rate_goal — unique on `(team_member_id, month)` | self-write, privileged read-only |
+| `closer_personal_goals` | team_member_id, month, slot (1–3), label | self-only, no manager/admin read — these are private |
+| `closer_habit_ticks` | composite pk `(team_member_id, month, slot, tick_date)` | row existence = done |
+| `closer_work_schedule` | team_member_id (pk), working_days (smallint[], ISO weekdays) | readable by any active team member (needed to compute someone else's scheduled-day count for a team roster view), self-write + admin-write |
 
 #### `client_settings`
-Per-client overrides.
 
-| Column | Type | Notes |
-|---|---|---|
-| `key` | text (pk) | |
-| `value` | jsonb | |
+Per-client overrides, key/value jsonb. Common keys: `qualified_threshold`, `premium_threshold`, `is_uk` (or a more general tax-region flag), `currency`, `funnel_base_urls` (for tracking-link generators), `brand_primary_color`, `brand_secondary_color`, and a conversion rate per non-base currency the client actually receives payments in (fixed, updated manually — not live FX).
 
-Common keys: `qualified_threshold` (£1K default), `premium_threshold` (£2K default), `is_uk` (boolean — drives VAT calc), `currency`, `vsl_base_url` (for YouTube generator), `brand_primary_color`, `brand_secondary_color`.
+#### `webhook_logs`, `sync_state`, `payment_exclusions`
 
-#### `webhook_logs`
-Audit trail for every inbound webhook.
+Audit trail for every inbound webhook (source, event_type, payload, processed_at, success, error); last-successful-run bookkeeping per polling source; hard-delete exclusion keys (see `payments` above).
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid (pk) | |
-| `source` | text | `stripe` / `calendly` / `typeform` / etc. |
-| `event_type` | text | |
-| `payload` | jsonb | full incoming body |
-| `processed_at` | timestamptz | |
-| `success` | boolean | |
-| `error` | text null | |
+#### `career_applications` (optional)
+
+Only if the client runs a hiring funnel through the dashboard. id, submitted_at, role, name, email, phone, portfolio_url, message, page_url, utm fields. Public write via a no-auth, host-allowlisted endpoint — same pattern as the page-view beacon.
+
+#### `onboarding_responses` (optional)
+
+Only if the client has a distinct post-close onboarding survey, separate from the lead-capture form. id, lead_id, deal_id, email, name, form_id, response_id, submitted_at, `answers` jsonb (generic — don't assume a finalized question set), created_at. Best-effort matched to a lead/deal by email; never blocked from saving just because nothing matched.
 
 ### Row-level security (RLS)
 
-Enable RLS on every table. Default policy: only auth'd users from `team_members` can SELECT, only Admins can INSERT/UPDATE/DELETE on most tables.
-
-Example policy:
+Enable RLS by default. Standard policy: only auth'd users from `team_members` can SELECT; privileged roles (or per-tab permission) required for INSERT/UPDATE/DELETE on most tables.
 
 ```sql
 ALTER TABLE leads ENABLE ROW LEVEL SECURITY;
@@ -448,7 +432,7 @@ CREATE POLICY "team can read leads"
   );
 ```
 
-For tabs that depend on per-tab permissions (e.g. Payments), check `tab_permissions`:
+Tab-gated tables check `tab_permissions`:
 
 ```sql
 CREATE POLICY "users with permission can read payments"
@@ -466,36 +450,46 @@ CREATE POLICY "users with permission can read payments"
   );
 ```
 
+**A table that supports hard-delete-plus-exclusion (like `payments`, see above) doesn't need row-level filtering for "this row shouldn't be visible" — deleted means gone.** Don't layer a `hidden`-flag RLS filter on top of an exclusion-table delete mechanism; pick one deletion model per table and be consistent, or you'll end up with two disagreeing sources of truth for "is this row really there."
+
+Private tables (like `closer_personal_goals`/`closer_habit_ticks`) should have **no** manager/admin read policy at all — don't rely on the frontend simply not rendering the data for non-self viewers, enforce it at the RLS layer.
+
 ---
 
 ## 6. Authentication + role-based permissions
 
 ### Supabase Auth setup
 
-Enable Email/Password auth (no magic links — adds friction for sales team).
+Magic-link email auth (no password) — least friction for a non-technical sales team, and it also removes an entire class of "forgot password" support requests.
 
-Don't bother with OAuth providers in v1.
+### Auth-to-team-member linking — build the self-heal step from day one
+
+A `team_members` row can be created before OR after the corresponding Supabase auth user exists (an admin adds someone by email before they've ever logged in; or they sign up and get linked later). Handle both orderings:
+1. A trigger on `auth.users` insert/confirm that links to a matching `team_members.email`, if one exists.
+2. A callable "link me" RPC the app invokes on login when no link is found yet, matching the newly-authenticated email against an unlinked `team_members` row.
+
+Skipping this and assuming one ordering is a real, recurring source of "I can't log in" support tickets.
 
 ### Role hierarchy
 
 | Role | Default tab access | Can edit team |
 |---|---|---|
-| `admin` | All tabs | Yes |
-| `manager` | All tabs except Settings | No (can edit own team) |
-| `sales_team` | Overview, role-relevant tabs | No |
-| `closer` | Closers tab, EOD form, own profile | No |
-| `phone_setter` | Phone Setters tab, EOD form, own profile | No |
-| `dm_setter` | DM Setters tab, EOD form, own profile | No |
+| `admin` | All tabs (bypasses tab_permissions entirely) | Yes, any role |
+| `manager` | Broad, minus Settings' raw config section | Roles below manager only, never admin/manager rows |
+| `sales_team` / `closer` / `phone_setter` / `dm_setter` | Role-relevant tabs + own EOD form + own profile + My Dashboard | No |
+
+Enforce, both client- and server-side: no self-demotion/self-promotion; a manager can't touch an admin or another manager's row.
 
 ### Implementation pattern
 
-Build a `useUser()` hook that returns the current `team_members` row + their `tab_permissions` map. Wrap routes in a `<RequireAccess tab="payments">` HOC that checks `tab_permissions`.
+Build a `useUser()` hook returning the current `team_members` row + its `tab_permissions` map, plus a companion `useRealUser()` that always returns the true authenticated identity regardless of any "View As" impersonation state (see §11) — most components should call `useUser()`, but the impersonation banner, the "who can impersonate whom" check, and any audit-context logging should call `useRealUser()`.
 
 ```tsx
 // src/hooks/useUser.ts
 export function useUser() {
+  const { targetId } = useImpersonation();
   const { data, isLoading } = useQuery({
-    queryKey: ["currentUser"],
+    queryKey: ["currentUser", targetId],
     queryFn: async () => {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) return null;
@@ -504,10 +498,25 @@ export function useUser() {
         .select("*, tab_permissions(*)")
         .eq("auth_user_id", user.id)
         .single();
+      // If impersonating and the real user is privileged, swap to the target's own row.
+      if (targetId && (member?.role === "admin" || member?.role === "manager")) {
+        const { data: target } = await supabase
+          .from("team_members")
+          .select("*, tab_permissions(*)")
+          .eq("id", targetId)
+          .single();
+        return target ?? member;
+      }
       return member;
     },
   });
   return { user: data, isLoading };
+}
+
+export function hasTabAccess(user: TeamMember | null, tab: TabKey) {
+  if (!user) return false;
+  if (user.role === "admin") return true;
+  return user.tab_permissions.some((p) => p.tab_key === tab && p.granted);
 }
 
 // src/components/RequireAccess.tsx
@@ -515,117 +524,34 @@ export function RequireAccess({ tab, children }: Props) {
   const { user, isLoading } = useUser();
   if (isLoading) return <Spinner />;
   if (!user) return <Navigate to="/login" />;
-  const hasAccess =
-    user.role === "admin" ||
-    user.tab_permissions.some((p) => p.tab_key === tab && p.granted);
-  if (!hasAccess) return <NoAccessPage />;
+  if (tab && !hasTabAccess(user, tab)) return <Navigate to="/no-access" />;
   return <>{children}</>;
 }
 ```
 
+**Wrap every route** in `<RequireAccess tab="...">` — this is the single enforcement point for tab gating in the frontend. (RLS is still the real security boundary; `RequireAccess` is UX, not the security control.)
+
 ### Team Members management UI
 
-Per `requirements.md` §Team Members. Three sub-tabs (All Users / Sales Team / Pending Invites). Each user row has actions: edit role, edit tab permissions, deactivate, delete. Modal for the granular tab toggle (mirror the existing "Tab Access for User" UI from Sales Dashboard IO screenshots).
+Three sub-tabs (All Users / Sales Team / Pending Invites). Each row: edit role, edit tab permissions, deactivate, delete. Tab-permission modal lists every gated tab grouped by nav section; admin rows show the toggles as visibly disabled/informational, since admins bypass gates regardless.
 
 ---
 
-## 7. Data ingestion — API polling jobs
+## 7. Data ingestion — webhook endpoints (the primary path)
 
-Build each as a Supabase Edge Function on a cron schedule (Supabase pg_cron extension or external cron via GitHub Actions / Vercel Cron).
+Build each as a Supabase Edge Function (HTTP-triggered). This is where most of the real ingestion logic lives — treat these as first-class, not as an afterthought to the polling jobs in §8.
 
 ### Pattern
 
 ```typescript
-// supabase/functions/calendly-sync/index.ts
+// supabase/functions/booking-webhook/index.ts
 import { createClient } from "@supabase/supabase-js";
 
 Deno.serve(async (req) => {
-  const supabase = createClient(/*...*/);
-  const calendlyToken = Deno.env.get("CALENDLY_API_KEY")!;
-
-  // 1. Determine sync window — last successful sync up to now
-  const { data: lastSync } = await supabase
-    .from("sync_state")
-    .select("last_run_at")
-    .eq("source", "calendly")
-    .single();
-  const since = lastSync?.last_run_at ?? "1970-01-01";
-
-  // 2. Fetch from external API
-  const events = await fetch(
-    `https://api.calendly.com/scheduled_events?min_start_time=${since}`,
-    { headers: { Authorization: `Bearer ${calendlyToken}` } }
-  ).then((r) => r.json());
-
-  // 3. Upsert into Supabase (idempotent)
-  for (const event of events.collection) {
-    await supabase
-      .from("bookings")
-      .upsert({
-        calendly_event_id: event.uri,
-        scheduled_for: event.start_time,
-        // ... mapped fields
-      }, { onConflict: "calendly_event_id" });
-  }
-
-  // 4. Record sync state
-  await supabase
-    .from("sync_state")
-    .upsert({ source: "calendly", last_run_at: new Date().toISOString() });
-
-  return new Response(JSON.stringify({ count: events.collection.length }));
-});
-```
-
-### Required jobs + cadences
-
-| Job | Source | Cadence | Notes |
-|---|---|---|---|
-| `calendly-sync` | Calendly API | every 5 min | Bookings + cancellations |
-| `stripe-sync` | Stripe API | every 5 min | Charges + refunds + failed |
-| `whop-sync` | Whop API | every 5 min | Same |
-| `pim-sync` | PIM API | every 30 min | Slower-moving |
-| `meta-ads-sync` | Meta Marketing API | every 1 hr (spend), daily (full attribution) | Rate limits |
-| `google-ads-sync` | Google Ads API | daily | |
-| `youtube-stats-sync` | YouTube Data API | daily | View counts per video |
-| `close-leads-sync` | Close API | every 15 min | Custom fields + activity |
-| `missed-installment-cron` | Internal | daily | Compare due dates against payments → flip Client CRM status to "behind" |
-
-**Optional / Phase 2 polling jobs (only if the dashboard surfaces this data):**
-- `kit-sync` — Kit API hourly for email send/open/click stats (only if Email Sequences tab needs live performance metrics)
-- `pandadoc-sync` — PandaDoc API every 30 min for contract status (only if Client CRM needs to show contract-signed status)
-
-### Idempotency rules
-
-Every poll must be safe to run twice. Use `upsert` with a unique key (e.g. `calendly_event_id`, `processor + processor_payment_id`). Never insert blindly.
-
-### Per-poll error handling
-
-Wrap each external API call in try/catch. Log to `webhook_logs` (or a separate `sync_logs` table). Don't crash the whole job if one record fails — log it and move on.
-
-### Backfill capability
-
-Each sync function should accept an optional `since` parameter so you can backfill historical data (e.g. when onboarding a client who already has Stripe history).
-
----
-
-## 8. Data ingestion — webhook endpoints
-
-> **Scope reminder:** these webhook endpoints write data INTO the dashboard's Supabase. They do NOT fire Slack messages, send PandaDoc contracts, or trigger Kit emails — those are separate n8n workflows wired in parallel. See [`playbook/03-automations/per-automation/`](../../playbook/03-automations/per-automation/) for those.
-
-These endpoints handle events that originate INSIDE our system (no external API to poll). They're built as Supabase Edge Functions (HTTP-triggered).
-
-### Pattern
-
-```typescript
-// supabase/functions/typeform-lead-webhook/index.ts
-import { createClient } from "@supabase/supabase-js";
-
-Deno.serve(async (req) => {
-  // 1. Verify signature
-  const signature = req.headers.get("typeform-signature");
+  // 1. Verify signature (see the table below — method varies by provider)
+  const signature = req.headers.get("provider-signature-header");
   const body = await req.text();
-  if (!verifyTypeformSignature(signature, body, Deno.env.get("TYPEFORM_SECRET")!)) {
+  if (!verifySignature(signature, body, Deno.env.get("PROVIDER_SECRET")!)) {
     return new Response("Unauthorized", { status: 401 });
   }
 
@@ -634,208 +560,291 @@ Deno.serve(async (req) => {
 
   // 2. Always log to webhook_logs (audit trail)
   await supabase.from("webhook_logs").insert({
-    source: "typeform",
-    event_type: payload.event_type,
+    source: "booking_platform",
+    event_type: payload.event,
     payload,
   });
 
-  // 3. Extract + upsert (idempotent on email or phone)
-  const lead = extractLeadFields(payload);
-  await supabase.from("leads").upsert(lead, { onConflict: "email" });
+  // 3. Extract + upsert (idempotent on the provider's own event id)
+  const booking = extractBookingFields(payload);
+  await supabase.from("bookings").upsert(booking, { onConflict: "calendly_event_id" });
 
+  // Return 200 even on internal errors where the provider will retry — log
+  // the failure instead of letting a retry storm hammer the endpoint.
   return new Response("OK");
 });
 ```
 
 ### Required endpoints
 
-Only the events that originate in our forms get a webhook endpoint here. External systems (Calendly, Stripe, Whop, PIM) are handled by the polling jobs in §7.
-
 | Endpoint | Source | Writes to | Idempotency key |
 |---|---|---|---|
-| `typeform-lead-webhook` | Typeform (lead qualification form — organic + paid) | `leads` (upsert) | email or phone |
-| `webinarjam-register-webhook` | Custom opt-in page (webinar funnel only) | `leads` (upsert) | email or phone |
-| `deal-form-webhook` | Google Form / Typeform (Deal Form — closer submits post-close) | `deals` (insert), `leads` (upsert match) | external form submission ID |
-| `eod-form-webhook` | Per-role EOD form (closer / phone setter / DM setter) | `eod_reports` (insert) | (team_member_id, report_date) |
+| Booking webhook | Booking platform (bookings, cancellations, no-shows) | `bookings` (upsert), `lead_touchpoints`, `leads` (update) | provider event id |
+| Card processor webhook | Stripe-style | `payments` (upsert) | `(processor, processor_payment_id)` |
+| Alt processor webhook | Whop-style | `payments` (upsert) | `(processor, processor_payment_id)` |
+| Lead form webhook | Lead-capture form (organic + paid variants) | `leads` (upsert), `lead_touchpoints`, raw response log table | email or phone; `(form_id, response_id)` for the raw log |
+| Deal form webhook | Closer-submitted deal form | `deals` (insert), `leads` (upsert-match) | phone-normalized/email match; create the lead if truly no match — don't drop a real deal over a matching miss |
+| EOD form webhook | Per-role EOD form | `eod_reports` (insert) | `(team_member_id, report_date)` |
+| Webinar milestone webhook | Webinar platform, via an automation relay | `webinar_attendance` (upsert), `leads` (find-or-create on `registered`) | `(webinar_id, email)` |
+| Low-ticket purchase webhook (optional) | Order-bump/OTO checkout, relayed by the automation layer regardless of actual processor | `payments` (`processor: manual`, `is_low_ticket: true`) | dedup window (e.g. 10 min) on `(lead, amount, currency)` — a purchase can legitimately arrive through more than one relay path |
+| Post-close onboarding form webhook (optional) | Separate from the lead-capture form | `onboarding_responses` | `(form_id, response_id)` |
+| Page-view / split-test beacon | Landing page JS | `page_views` | none — pure event log |
+| Career application webhook (optional) | Careers landing page | `career_applications` | none |
 
-**Optional (Phase 2):**
-- `track-pageview` — landing page view JS pings → `pageviews` table for funnel-conversion analytics. Not required for v1.
+### Booking classification inside the webhook
 
-### Why no Stripe / Calendly / Whop webhook endpoints here
+This is the single most important piece of logic in the whole ingestion layer — see requirements.md §Booking Classification for the full rationale. Implement it as: try matching the event type's stable ID against known config first; if that doesn't match, fall back to matching the event type's own **display name** against a naming convention (e.g. a suffix like `(IG)`/`(PS)`/`(WB)`). Log which path matched — you will need this for debugging when a booking-platform event type gets silently regenerated.
 
-The polling jobs in §7 handle their data. We don't double-ingest. Those events DO have parallel webhooks in n8n (for Slack pings) but those don't write to Supabase — they only fire actions, which is out of scope for this build.
+**Attribution carve-out:** when the booking came through a setter's own dedicated link, don't let that link's UTM overwrite the lead's already-known attribution — inherit the lead's existing attribution instead. Only apply a booking's own UTM as last-click attribution when the booking wasn't made through a setter's dedicated link.
+
+**Lead policy varies by event type:** some event types (e.g. an IG-DM-sourced booking type) should create a lead if none matches; others should be match-only (drop the booking, log it, don't silently fabricate a lead) since `bookings.lead_id` should be not-null and a booking with no real lead behind it corrupts every rollup downstream.
 
 ### Webhook security
 
-For every endpoint, verify the source's signature before processing. If verification fails, return 401 + log to `webhook_logs` with `success=false`.
-
-| Source | Verification method |
+| Provider pattern | Verification method |
 |---|---|
-| Typeform | HMAC SHA-256 on `Typeform-Signature` header |
-| Google Forms (via Apps Script) | Shared-secret token in the request body or query |
-| WebinarJam | Custom token configured in the opt-in form's submit handler |
+| HMAC-signing providers (booking platform, card processor, lead-capture form) | HMAC-SHA256 over `${timestamp}.${body}` (or provider's documented format), with a replay-tolerance window (e.g. 300s) and a constant-time compare |
+| Shared-secret providers (some alt payment processors) | A literal shared-secret string in a custom header — **don't assume every provider signs with HMAC**, check what each one actually supports before building |
+| Your own forms / internal automation relays | A custom secret header you generate and configure on both ends |
+| Public no-auth endpoints (page-view beacon, career applications) | Host allowlist instead of a secret — reject (or soft-reject with 200, so the beacon script never surfaces an error to a visitor) requests from unexpected origins |
 
-Store webhook secrets as Supabase Edge Function secrets, never in code.
+Store webhook secrets as Supabase Edge Function secrets, never in code. If a provider only returns its signing secret once (some do, at subscription-creation time), capture and store it immediately — you won't get a second look.
+
+On signature-verification failure, log the failing headers (redacting anything like `authorization`/`cookie`) and a body preview to `webhook_logs` — you will need this to debug a real mismatch, and "it just returns 401" gives you nothing to work with when a provider's format doesn't match your assumption.
+
+### Test-data filtering
+
+Every lead-creating webhook should filter out the team's own test email addresses before writing anything — maintain a small allowlist/blocklist and check it consistently across every webhook that can create a lead, not just one of them.
 
 ---
 
-## 9. Building the 12 dashboard tabs
+## 8. Data ingestion — scheduled polling jobs
 
-For each tab, follow the same pattern:
-1. Define a SQL view or RPC function in Supabase that returns the metrics for the tab
-2. Build a React Query hook that calls that view
-3. Render with shadcn components (cards, tables, charts via Recharts)
+Reserve these for sources genuinely covered in §2's polling column: ad platforms, video-stats platforms, CRM call activity, financing/instalment-style processors with no webhook support. Build as a Supabase Edge Function registered on a `pg_cron` schedule via `pg_net`.
 
-Detailed per-tab specs in [`requirements.md`](requirements.md). Build order:
-
-### 9.1 Overview
-
-The hardest tab because it pulls from EVERY data source. Build last for maximum reuse of patterns.
-
-Key SQL view:
-
-```sql
-CREATE OR REPLACE VIEW v_overview_metrics AS
-WITH state_resolved AS (
-  SELECT
-    b.id AS booking_id,
-    b.lead_id,
-    CASE
-      WHEN b.cancelled_at IS NOT NULL THEN 'cancelled'
-      WHEN b.no_show_at IS NOT NULL THEN 'no_show'
-      WHEN d.id IS NOT NULL THEN 'deal'
-      WHEN b.scheduled_for < now() THEN 'live'
-      ELSE 'booked'
-    END AS state,
-    b.scheduled_for,
-    b.booking_utm_source,
-    b.booking_utm_medium,
-    b.booking_utm_campaign,
-    b.closer_id,
-    b.setter_id
-  FROM bookings b
-  LEFT JOIN deals d ON d.booking_id = b.id
-)
-SELECT
-  COUNT(*) FILTER (WHERE state IN ('live', 'deal', 'no_show')) AS calls_completed,
-  COUNT(*) FILTER (WHERE state IN ('live', 'deal')) AS live_calls,
-  COUNT(*) FILTER (WHERE state = 'no_show') AS no_shows,
-  COUNT(*) FILTER (WHERE state = 'cancelled') AS cancelled,
-  COUNT(*) FILTER (WHERE state = 'deal') AS deals,
-  COUNT(*) AS booked
-FROM state_resolved;
-```
-
-Filters are applied via `WHERE` clauses on the calling query — not in the view.
-
-### 9.2 Closers / DM Setters / Phone Setters
-
-Same pattern, sliced by `closer_id` / `setter_id`. Build a `team_member_id` parameter into the view or pass it as a WHERE clause.
-
-For Phone Setters specifically, the **avg triage speed** + **avg speed to lead** metrics need Close call activity data — make sure `close-leads-sync` pulls call activity, not just lead records.
-
-### 9.3 Ads Tracking
-
-Joins `ad_metrics` (spend) with `bookings` + `payments` (revenue) via UTM:
-
-```sql
-SELECT
-  am.campaign_name,
-  am.ad_set_name,
-  am.ad_name,
-  SUM(am.spend) AS spend,
-  SUM(am.impressions) AS impressions,
-  COUNT(DISTINCT l.id) AS leads,
-  COUNT(DISTINCT b.id) AS bookings,
-  COUNT(DISTINCT d.id) AS deals,
-  COALESCE(SUM(p.net_amount), 0) AS cash_collected
-FROM ad_metrics am
-LEFT JOIN leads l
-  ON l.lead_utm_source = 'meta'
-  AND l.lead_utm_campaign = am.campaign_name
-  AND l.lead_utm_content = am.ad_id  -- adjust based on your UTM scheme
-LEFT JOIN bookings b ON b.lead_id = l.id
-LEFT JOIN deals d ON d.booking_id = b.id
-LEFT JOIN payments p ON p.lead_id = l.id
-WHERE am.platform = 'meta'
-GROUP BY am.campaign_name, am.ad_set_name, am.ad_name;
-```
-
-### 9.4 YouTube Tracking
-
-Same pattern, joining `youtube_metrics` (views per video) with leads/bookings/payments via `utm_campaign = video_title`.
-
-### 9.5 Client CRM
-
-Read from `deals` + their `payment_plan` JSON. Compute status (`on_track` / `behind` / `completed`) on the fly:
+### Pattern
 
 ```typescript
-function deriveStatus(deal: Deal, payments: Payment[]): Status {
-  const totalPaid = payments
-    .filter((p) => p.lead_id === deal.lead_id)
-    .reduce((sum, p) => sum + p.total_amount, 0);
+// supabase/functions/ad-spend-sync/index.ts
+import { createClient } from "@supabase/supabase-js";
 
-  if (totalPaid >= deal.total_contract_value) return "completed";
+Deno.serve(async (req) => {
+  const supabase = createClient(/*...*/);
+  const adToken = Deno.env.get("META_ACCESS_TOKEN")!;
 
-  const overdueInstallments = deal.payment_plan.filter((i) =>
-    i.due_date < new Date() && i.status !== "paid"
-  );
-  if (overdueInstallments.length > 0) return "behind";
+  // Pull a rolling window (e.g. last 7 days), not just "since last run" —
+  // ad platforms keep revising attribution after the fact, so a narrow
+  // incremental pull will miss those revisions.
+  const events = await fetch(
+    `https://graph.facebook.com/v21.0/act_.../insights?date_preset=last_7d`,
+    { headers: { Authorization: `Bearer ${adToken}` } }
+  ).then((r) => r.json());
 
-  return "on_track";
-}
+  for (const row of events.data) {
+    await supabase.from("ad_metrics").upsert(mapRow(row), {
+      onConflict: "platform,ad_id,date",
+    });
+  }
+
+  return new Response(JSON.stringify({ count: events.data.length }));
+});
 ```
 
-### 9.6 Commissions
+### Registering the cron
 
-Apply the matrix from [`requirements.md`](requirements.md):
+```sql
+-- Idempotent registration: unschedule-then-recreate by name, so re-running
+-- the migration never produces duplicate jobs.
+select cron.unschedule('ad-spend-sync') where exists (
+  select 1 from cron.job where jobname = 'ad-spend-sync'
+);
+select cron.schedule(
+  'ad-spend-sync',
+  '0 6 * * *',  -- daily, 06:00 UTC
+  $$ select net.http_post(
+    url := 'https://<project-ref>.supabase.co/functions/v1/ad-spend-sync',
+    headers := jsonb_build_object('Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'service_role_key'))
+  ) $$
+);
+```
+
+### Suggested cadences
+
+| Job | Source | Cadence | Notes |
+|---|---|---|---|
+| Financing/instalment processor sync | e.g. PayItMonthly-style partner | every 5 min | Iterate all agreements, oldest-first if no sort param exists; make it idempotent so a full re-walk is cheap |
+| Ad spend sync | Meta / Google Ads | daily, rolling 7-day window | Also expose as an on-demand "sync now" button using the same code path |
+| Video stats sync | Video platform (e.g. YouTube) | daily | View-count snapshot per video |
+| CRM call-activity sync | e.g. Close | daily, plus on-demand button | Schedule it to run **after** any daily reporting job that reads from it, so the report sees fresh data — order matters if multiple crons chain together |
+| Daily/weekly digest | Internal — reads your own already-ingested tables | daily or weekly | Not really "ingestion," but depends on ingestion having already run — schedule it last in the chain |
+
+**Order dependencies matter.** If a daily report or digest job reads from a CRM-sync table, schedule the CRM sync earlier in the day and have the report job optionally trigger a synchronous pre-sync of its own (short timeout, non-fatal on failure) so it isn't purely at the mercy of cron-ordering luck.
+
+### Idempotency + error handling
+
+Same rules as webhooks: upsert on a unique key (`platform+ad_id+date`, `video_id+date`, external call-activity id), never insert blindly. Wrap each external API call in try/catch; log failures to `webhook_logs` or a dedicated sync-log table; don't let one bad record crash the whole run.
+
+### Backfill capability
+
+Every sync function should accept an optional `since`/window parameter, but the actual historical backfill for a brand-new client is usually a **separate one-off script**, not the daily function itself run repeatedly — see §9.
+
+### Dead code hygiene
+
+If you scaffold a polling job for a source that later turns out to have a good-enough webhook, **delete the polling job** (or clearly mark it unused and never register its cron) rather than leaving it half-built with its actual writes commented out. Scaffolding that looks live but isn't wired to anything is actively misleading to whoever reads the codebase next.
+
+---
+
+## 9. Onboarding scripts — backfill, import, provisioning
+
+Beyond the live ingestion functions in §7–8, a new client onboarding typically needs a handful of one-time Node scripts, run manually against the client's Supabase project with the service-role key (not through the edge functions). Build these once as reusable templates; they get re-run per client.
+
+### Per-source backfill scripts
+
+One per external system that has a live sync/webhook, mirroring that live path's own field-mapping and matching logic (don't let the backfill drift from what the live webhook actually does — copy its logic, don't reinvent it):
+- Booking platform — full historical sync; chunk if the API times out on long ranges
+- Card / alt processor — full charge/payment history
+- Financing/instalment processor — same logic as its daily poll, run once for full history
+- Ad platform — chunked into ~30-day windows if the API can't handle a long single range
+- Video platform — one-time or repeatable view-count snapshot seed
+- Lead form — full historical pull via the API for completed responses
+
+Shared helpers worth centralizing (a small internal `_lib` module): a lead-matching function (email → phone → exact-name-match cascade, cached within a run), an upsert-payment helper that converts non-base-currency amounts at write time using the client's configured rates, and a summary printer. On update, never clobber a manually-set `lead_id`/`closer_id`/`setter_id`; for a brand-new payment on a lead with prior history, auto-inherit that lead's most recent closer/setter attribution so a repeat customer's second payment doesn't need manual re-attribution.
+
+### CSV import scripts — when the API genuinely can't give you what you need
+
+Two real scenarios where a script needs a locally-exported CSV instead of talking to the API:
+
+1. **Partial form submissions with contact info.** Most form platforms' Responses API only returns completed responses or fully-anonymous abandons — never a partial submission that captured a name/email/phone before the visitor left. If you need those "warm" partial leads for a new client's historical data, the CSV export (not the API) is often the only source that includes them.
+2. **Pre-dashboard historical deals.** If deals were being tracked in a spreadsheet before the dashboard existed, write a one-time import script that reads that export, auto-creates placeholder leads for anyone not already in the system (tagged with a distinguishing `source_form` value like `deal_form_backfill`, not silently merged into real intake), and auto-creates inactive placeholder team-member rows for any closer/setter name in the export who isn't on the current roster — don't block the import on a clean roster match. Dedup on a natural composite key (e.g. customer email + close date + contract value) so the script is safe to re-run.
+
+### Repair/audit scripts
+
+Worth having as reusable templates, run occasionally rather than as part of onboarding: a script that re-derives `closer_id`/`setter_id` on bookings that are missing one (re-fetching from the booking platform / re-matching UTM), and propagates a lead's most recent closer/setter attribution onto that lead's payment rows where it's missing.
+
+### Team + auth seeding
+
+A script that idempotently creates the client's initial team roster: for each person, create a Supabase Auth user (magic-link, no password required), upsert their `team_members` row, and seed their default `tab_permissions` from a role-defaults map. **Keep the actual roster data out of the reusable script** — pass it as a config/data file per client rather than hardcoding names into the script itself, so the same script works unmodified for the next client.
+
+### Webhook registration scripts
+
+One per provider, run once when standing up a new client's integrations: find and remove any existing webhook subscription pointing at the same function URL (safe to re-run), create a fresh signing secret where the provider allows a client-supplied one (capture what the provider returns when it doesn't), register the subscription against the deployed function URL, and push the secret into the project's Edge Function secrets (via the Supabase CLI, with a manual fallback command printed if the CLI call fails).
+
+### Form-platform integration script (e.g. Google Forms + Apps Script)
+
+If a client's deal form or EOD form lives in a spreadsheet-backed form platform rather than a modern webhook-native one, a small Apps Script deployed on the sheet can fan out each submission to multiple destinations: build it as a config map keyed by sheet/tab name, each entry defining a column-to-field mapping and a list of destination webhooks (each with its own headers and an optional payload-reshaping function). This lets you add the dashboard's webhook as an "extra" destination alongside any pre-existing automation without touching the pre-existing one. Add a short delay before reading the just-submitted row if the platform's write-then-trigger timing isn't guaranteed to be synchronous.
+
+**Never commit a script with a live secret or project URL hardcoded in it** — even for an internal tooling script. Use environment/config injection, the same as everywhere else in the codebase.
+
+---
+
+## 10. Building the dashboard tabs
+
+For each tab, follow the same pattern:
+1. Define a SQL RPC function (or, for simpler CRUD tabs, a direct table query with joins) in Supabase that returns the metrics for the tab
+2. Build a React Query hook that calls it
+3. Render with shadcn components (cards, tables, charts via Recharts)
+
+Detailed per-tab specs in [`requirements.md`](requirements.md). A few build notes worth calling out beyond the individual tab specs:
+
+### Shared components, not per-tab duplication
+
+DM Setters and Phone Setters should render the **same** setter-dashboard component, parameterized by role. Build the shared KPI set, medal-ranked scoreboard, and daily chart once. Don't hand-roll two near-identical tab implementations — every metric fix or UI tweak would then need to happen twice, and they will drift.
+
+### Overview
+
+The hardest tab because it pulls from every data source — build it early anyway (not last), since most other tabs' filter/date-range/RPC patterns are established here and reused everywhere else.
+
+```sql
+CREATE OR REPLACE FUNCTION get_overview_counts(
+  p_since timestamptz, p_until timestamptz,
+  p_closer_id uuid default null, p_setter_id uuid default null,
+  p_lead_source text default null, p_traffic text default null
+) RETURNS TABLE (
+  leads bigint, qualified_leads bigint, premium_leads bigint,
+  calls_completed bigint, live_calls bigint, no_shows bigint, cancelled bigint,
+  upcoming bigint, deals bigint, booked bigint,
+  cash_gross numeric, cash_after_fees numeric, cash_after_vat numeric
+) LANGUAGE sql STABLE AS $$
+  WITH state_resolved AS (
+    SELECT
+      b.id AS booking_id, b.lead_id,
+      CASE
+        WHEN b.cancelled_at IS NOT NULL THEN 'cancelled'
+        WHEN b.no_show_at IS NOT NULL THEN 'no_show'
+        WHEN d.id IS NOT NULL THEN 'deal'
+        WHEN b.scheduled_for < now() THEN 'live'
+        ELSE 'upcoming'
+      END AS state,
+      b.closer_id, b.setter_id
+    FROM bookings b
+    LEFT JOIN deals d ON d.booking_id = b.id
+    WHERE b.booked_at BETWEEN p_since AND p_until
+      AND (p_closer_id IS NULL OR b.closer_id = p_closer_id)
+      AND (p_setter_id IS NULL OR b.setter_id = p_setter_id)
+  )
+  SELECT
+    -- leads/cash/deals CTEs, all filtered by the SAME is_paid_traffic()-style
+    -- ads/organic classification used everywhere else in the schema —
+    -- letting the bookings CTE and the cash/leads CTEs disagree on that
+    -- classification is a real bug class, keep them on one shared function.
+    ...
+  FROM state_resolved;
+$$;
+```
+
+Every CTE inside a multi-source RPC (leads, bookings, cash, deals) must use the **same** shared ads-vs-organic classification helper — don't let one CTE inline its own copy of the logic. They will eventually disagree, and the resulting mismatch (e.g. Overview's "cash from ads" not reconciling with its own "booked calls from ads") is hard to spot until someone notices the totals don't add up.
+
+### Booking classification and attribution — see §7
+
+The RPC layer should trust `bookings.event_type` for what it reliably signals (direction: setter-called-out vs. self-booked) but scope *funnel* membership by the lead's `source_form`, not by forcing every funnel through a dedicated event type — see requirements.md §Booking Classification for why.
+
+### Ads Tracking
+
+Three-tier attribution priority inside the RPC: exact stable-ID match first, name-match (hard-filtered by a stable campaign ID when present) second, nearest-flight-window tie-break last. Pre-aggregate to one row per ad rather than joining day-by-day when the ranges get large — a naive per-day join is a real timeout risk once there's enough history.
+
+Expose **two** ROAS numbers from two different queries, not one: a loose "blended" headline figure (any UTM-campaign match plus manually-attributed leads, against total period spend) and a strict per-ad "attributed" figure (exact ad match, within-period signup only). Don't try to make one number serve both purposes — they answer different questions and will look "wrong" to someone expecting the other one if conflated.
+
+### Commissions
 
 ```typescript
 function calculateCommissionBase(payment: Payment, isUK: boolean): number {
-  let base = payment.processor === "pim" ? payment.net_amount : payment.total_amount;
-  if (isUK) base = base / 1.2;
-  return base;
+  const net = payment.total_amount - payment.refunded_amount;
+  if (payment.paid_in_full) return toBaseCurrency(net, payment.currency); // no VAT/fee netting at all
+  const base = payment.processor === "instalment_partner" ? payment.net_amount : net;
+  const converted = toBaseCurrency(base, payment.currency);
+  return isUK ? converted / 1.2 : converted;
 }
 
-function calculateCommission(payment: Payment, role: Role, isUK: boolean): number {
-  const base = calculateCommissionBase(payment, isUK);
-  const rate = role === "closer" ? 0.10 : 0.05;
-  return base * rate;
+function calculateCommissionRate(payment: Payment, role: Role): number {
+  if (role === "closer") return 0.10;
+  if (role === "phone_setter" && payment.setter_role === "triage_setter") return 0.03;
+  return 0.05; // setter (booked it themselves) or dm_setter
 }
 ```
 
-### 9.7 Financials Hub
+**Manager-override commissions are a separate function**, not a parameterization of the per-payment commission function above — they're a pool roll-up (a % of a whole group's combined cash), not an individual attribution. Always compute on the net-of-fees-and-tax basis, regardless of any individual payment's `paid_in_full` flag. Gate access with an explicit allow-list check **inside the function itself**, not just a tab-permissions row — see requirements.md §Commissions "Management" sub-tab for why a role check alone isn't sufficient here.
 
-Aggregations across `payments` + `expenses`:
+### My Dashboard / goal pacing
 
-- Total Cash Collected (incl VAT) = SUM(payments.total_amount)
-- Total Cash Collected after fees = SUM(payments.net_amount)
-- Cash Collected after VAT = SUM(payments.net_amount) / 1.2 (UK only)
-- Total Processing Fees = SUM(total_amount) - SUM(net_amount)
-- Gross Profit = (Cash after VAT) - (sum of expenses)
-- Scaling Offers share = 25% of Gross Profit
-- Client Net Profit = Gross Profit - Scaling Offers share
+The pacing RPC must accept an explicit target-person parameter (not resolve the caller purely from `auth.uid()` inside the function), and authorize that parameter server-side (self, or a privileged caller). This is what makes "View As" impersonation work correctly for this tab — see §11.
 
-Render as KPI cards on the top + a P&L table below.
+### Financials Hub
 
-### 9.8 EOD Reports
+Sum `financials_spend_adjustments` into the ad-spend line **only inside this RPC** — never write adjustments back into `ad_metrics` itself, and never read the adjustments table from any other tab's query.
 
-Read from `eod_reports`. Filter by role + date. Render as a wide table (columns vary per role — render the `payload` JSON dynamically).
+### Trends
 
-### 9.9 Payments + Failed Payments
-
-Straight reads from `payments` and `failed_payments`. Edit modal updates `payments.closer_id` + `payments.setter_id`.
+Gate this RPC to admin/manager server-side (raise an exception for anyone else calling it directly, don't rely solely on the frontend hiding the tab) — it surfaces qualification/diagnostic data, not a number closers need day to day.
 
 ---
 
-## 10. Cross-cutting features
+## 11. Cross-cutting features
 
 ### Filters (multi-stack)
 
 Every dashboard tab has a filter bar at the top. Filter state lives in URL search params so links are shareable.
 
 ```tsx
-// src/components/FilterBar.tsx
 const [searchParams, setSearchParams] = useSearchParams();
 const filters = {
   closer: searchParams.get("closer"),
@@ -844,138 +853,148 @@ const filters = {
   funnel: searchParams.get("funnel"),
   budget: searchParams.get("budget"),
 };
-
-// Pass filters to the data hook:
 const { data } = useOverviewMetrics(filters);
 ```
 
-The data hook builds the SQL WHERE clause from the filter state.
+### Shared date-range context
 
-### YouTube Tracking Link Generator
+A single date-range provider at the app-shell level, shared across every tab for the session — not a per-tab local state. Presets (All time / Today / Yesterday / Last 7/30/90 days / This month / Last month / This year) plus a custom two-month calendar picker. Be careful with the inclusive/exclusive boundary convention (e.g. `since` inclusive, `until` exclusive-next-day-midnight) and document it once, in the picker component, rather than letting every RPC caller guess.
 
-Per [§6 YouTube Tracking in requirements.md](requirements.md#6-youtube-tracking).
+A tab that needs to override the date range entirely (e.g. Webinar Funnel's session-mode picker) should hide the shared date controls while its own selector is active, not show both at once in a way that implies they compose.
 
-Build as a small page under YouTube Tracking tab. Form:
-- Video title (text input)
-- Generate button
-- Output URL (read-only with copy-to-clipboard)
-- Below: admin-only base URL config (saves to `client_settings`)
+### "View As" impersonation
 
-### AI Weekly Update
+Store the impersonation target client-side, scoped to the browser tab (survives a refresh, doesn't leak across tabs or persist indefinitely — sessionStorage is the right lifetime). Keep `useUser()` (the effective, possibly-impersonated identity — nearly every component should call this) and `useRealUser()` (the true authenticated identity — only the impersonation banner, the "who can impersonate whom" check, and audit logging should call this) as two separate hooks. Access rule: admins can impersonate anyone; managers only roles below manager.
 
-Phase 9.5+ feature. Cron job (Sunday morning) → query Supabase for week's metrics → call Claude API with structured prompt → output a markdown digest. Where the digest goes (Slack post, email, or in-dashboard view) is configured separately — for the dashboard build, just produce the markdown and store it in a `weekly_updates` table; downstream delivery is an n8n concern.
+**The one thing this pattern doesn't solve for free:** any RPC that resolves identity server-side from the session token (`auth.uid()`) rather than an explicit parameter will still see the real admin's session underneath an impersonated view. Every such RPC needs an explicit target-person parameter, authorized server-side against the real caller — see the My Dashboard pacing RPC in §10 as the reference pattern.
 
-### Date filtering
+### Cache-invalidation convention
 
-Most tabs need date filtering. Build a `<DateRangePicker>` component. Defaults to current month.
+Any mutation touching money (a new/edited/deleted payment, deal, or expense) should invalidate a consistent cluster of query keys together — payments, financials, commissions, closer/setter rollups, overview counts, and any ads-attribution queries if the mutation touched attribution. Decide this cluster once, early, and keep every money-mutation's `onSuccess` invalidating the same set — a dashboard number that goes stale after an edit because one mutation forgot one query key is a recurring, hard-to-notice bug class.
+
+### Manually-triggerable sync buttons
+
+For every scheduled polling job (§8), also expose an on-demand "sync now" button in the relevant tab, calling the exact same Edge Function the cron calls. This gives the team a fast path for "I need this number right now" without needing you to trigger a backfill manually.
+
+### AI Weekly/Daily Update
+
+Cron job → query the same RPCs/views the dashboard itself uses (don't build a second, parallel query path just for the digest) → call an LLM API with a structured prompt → produce a markdown/formatted digest. If the client uses a call-recording/note platform, optionally cross-reference it to flag shown-but-unrecorded calls and generate a short coaching note on why a call didn't close, from its summary/transcript. Where the digest goes (a chat channel, email, in-dashboard) is a downstream/automation-layer concern — the dashboard's job is to produce the content and, if useful, store it.
+
+### Tracking-link generators
+
+Standard pattern for any organic content channel (video platform is the reference case): pick from a dropdown of already-synced content items (not a free-text title field — this guarantees the generated link's campaign value exactly matches what the daily stats sync will report against), generate a UTM-tagged URL, copy-to-clipboard.
 
 ---
 
-## 11. VAT, currency, and commission math
+## 12. VAT, currency, and commission math
 
-### VAT
+### VAT / regional tax
 
-Read `client_settings.is_uk`. If true:
-- Show "Cash Collected" on Overview as NET of VAT (= net_after_fees ÷ 1.2)
-- Show on Financials Hub as both gross + net of VAT
-- Apply to commission calculations
+Read a per-client tax-region flag (e.g. `is_uk`). If set:
+- Net-of-tax = net-of-fees ÷ 1.2 — applied on Overview, Financials Hub, and every commission calculation
+- **Individual** per-payment commissions skip this division entirely when `paid_in_full` is set (full gross, no netting at all)
+- **Manager-override** commissions apply the ÷1.2 (and fee-netting) unconditionally, even on a paid-in-full payment — the paid-in-full exception is deliberately individual-commission-only and must not leak into the manager-override calculation
 
-If false: no VAT division anywhere.
+If no tax region applies: no division anywhere.
 
 ### Currency
 
-Read `client_settings.currency` (default `GBP`). Format all numbers using `Intl.NumberFormat`:
+Read the client's base currency from `client_settings` (default whatever the client's home market is). Format with `Intl.NumberFormat`:
 
 ```typescript
 const formatter = new Intl.NumberFormat("en-GB", {
   style: "currency",
-  currency: clientCurrency,
+  currency: clientBaseCurrency,
 });
-formatter.format(amount); // "£3,000.00"
+formatter.format(amount);
 ```
 
-### Commission base for PIM
+Convert any non-base-currency payment into the base currency **at write time** (in the ingestion function/backfill script), using fixed rates stored in `client_settings` — not live FX. This is a deliberate simplification; revisit only if a client does significant multi-currency volume.
 
-**Critical correction:** for PayItMonthly payments, use the `net_amount` PIM reports (what they actually deposit), NOT a calculated 0.85 × total. PIM's actual fee may differ from 15% per transaction.
+### Commission base — full matrix
 
-```typescript
-const commissionBase = isPIM
-  ? (payment.net_amount / (isUK ? 1.2 : 1))
-  : (payment.total_amount / (isUK ? 1.2 : 1));
-```
+See requirements.md §Commissions for the full table. The one rule most likely to get missed in a first implementation: **`paid_in_full` overrides everything else** — skip both the fee-netting AND the tax division, regardless of processor. Every other rule (processor-specific netting, tax division) only applies when `paid_in_full` is false.
 
 ---
 
-## 12. Testing the build
+## 13. Performance: security definer vs. RLS on hot-path RPCs
+
+For most tables, `security invoker` RPCs (which re-evaluate RLS per row) are fine. But once an RPC joins several large tables with RLS-checking subqueries evaluated per row (a tab-permission check, an active-team-member check, etc. re-run for every joined row), that per-row overhead can blow a reasonable statement timeout — this genuinely happened on the reference build for several of the busiest RPCs (ads tracking, webinar metrics, goal-state, split-test results).
+
+**Fix pattern:** convert the specific RPC to `security definer`, and replace the per-row RLS re-evaluation with a **single up-front authorization check** inside the function body:
+
+```sql
+CREATE OR REPLACE FUNCTION get_ads_tracking(p_since timestamptz, p_until timestamptz, p_funnel text default null)
+RETURNS TABLE (...) LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  IF NOT (is_active_team_member() OR auth.role() = 'service_role') THEN
+    RAISE EXCEPTION 'not authorized';
+  END IF;
+  RETURN QUERY SELECT ...; -- the actual aggregation, now running without per-row RLS overhead
+END;
+$$;
+```
+
+**Do this deliberately, not by default.** `security definer` bypasses RLS entirely inside the function, so the in-body check is now the *only* gate — don't skip it. These functions are exposed to `anon`/`authenticated` PostgREST roles by default (Supabase's standard exposure), so an RPC converted to `security definer` with no in-body check is a real data leak, not a performance win. Keep a short list, in code comments or a README, of which RPCs are `security definer` and why, so a future migration doesn't accidentally drop the in-body check while "cleaning up."
+
+Leave less frequently-hit or narrowly-scoped RPCs (e.g. the Trends query, which is already gated to admin/manager and doesn't need to run under load) as `security invoker` with a simple in-body role check instead — you don't need to convert everything, only the genuinely hot paths.
+
+---
+
+## 14. Testing the build
 
 ### Unit tests (Vitest)
 
 Cover:
-- Commission calculations (every processor + UK/non-UK combo)
-- VAT calculations
-- Date math (live call detection, days behind, monthly pacing)
-- Status derivation (Client CRM)
+- Commission calculations (every processor + region + `paid_in_full` combo, plus the triage-rate case)
+- Tax calculations
+- Date math (live-call detection, days behind, monthly pacing, the goal-pacing formula)
+- Status derivation (Client CRM on-track/behind/completed)
+- The ads-vs-organic allowlist classification (add a test per known organic tag, plus a "new/unknown medium defaults to paid" case — this is the exact class of bug that's bitten the reference build before)
 
 ### Integration tests (Vitest + Supabase test client)
 
 Cover:
-- Lead matching (Typeform partial → full updates same record)
-- Booking creation + state derivation
-- Payment matching to lead
+- Lead matching (partial → full form submission updates the same record, not a duplicate)
+- Booking creation + state derivation, including the event-type-name-matching fallback
+- Payment matching to lead, including the phone-normalization fallback
+- The setter-link attribution carve-out (a setter-booked call shouldn't overwrite a lead's existing attribution)
 
 ### E2E tests (Playwright)
 
-Cover the funnel walkthrough (per `requirements.md` §Phase 10):
+Cover the funnel walkthrough for each funnel the client actually runs:
 
 ```typescript
-test("VSL paid premium path end-to-end", async ({ page }) => {
-  // 1. Visit paid landing page
+test("paid ad → premium lead → booking, end-to-end", async ({ page }) => {
   await page.goto("https://test.client.com/paid?utm_source=meta&utm_campaign=test");
-
-  // 2. Click CTA → Typeform
   await page.click("text=Get Started");
-
-  // 3. Fill Typeform with premium budget
-  await page.fill('[data-testid="experience"]', "1-3 years");
-  await page.fill('[data-testid="challenge"]', "test challenge");
-  await page.fill('[data-testid="email"]', "test@example.com");
-  // ... etc.
-  await page.selectOption('[data-testid="budget"]', "10k+");
-
-  // 4. Verify routing to premium post-booking
+  await page.fill('[data-testid="budget"]', "10k+");
+  // ... complete the form
   await expect(page).toHaveURL(/post-booking-premium/);
-
-  // 5. Verify pixel fired (check Meta pixel network calls)
-  // 6. Verify lead row created in Supabase with correct UTMs
-  // 7. Verify dashboard shows the lead with correct attribution
+  // Verify: pixel fired on the premium threshold, lead row created with
+  // correct UTMs + campaign id, dashboard shows the lead with correct
+  // attribution.
   //
-  // (Slack notification side is tested separately as part of n8n workflow QA —
-  //  not in this dashboard's test suite.)
+  // (Chat/notification-side automation is tested separately as part of
+  //  the automation layer's own QA — not in this dashboard's test suite.)
 });
 ```
 
-Run a Playwright walkthrough for every funnel variant before going live.
+Run a walkthrough for every funnel variant before going live.
 
 ---
 
-## 13. Deployment to Vercel
+## 15. Deployment to Vercel
 
 ### One-time setup (per client)
 
 ```bash
-# 1. Push the repo to GitHub
 git remote add origin git@github.com:dudley-rgb/<client-slug>-dashboard.git
 git push -u origin main
 
-# 2. Connect the repo to Vercel
 # Vercel UI → New Project → Import Git Repository → pick the repo
-
-# 3. Set env vars in Vercel project settings:
-# VITE_SUPABASE_URL
-# VITE_SUPABASE_ANON_KEY
-
-# 4. Configure custom domain (e.g. <client>.scalingoffers.app)
-# Vercel UI → Domains → Add → DNS records
+# Set env vars: VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY
+# Configure custom domain
 ```
 
 ### Continuous deployment
@@ -984,67 +1003,62 @@ Pushes to `main` deploy to production. PRs deploy preview URLs.
 
 ### Production verification
 
-After every deploy, run:
-- Manual login as admin → verify all tabs load
-- Trigger a test webhook → verify Supabase write
-- Check Vercel Analytics for errors
+After every deploy: log in as admin → verify every tab loads (including the ones gated behind manager-override / privileged-only access, logged in as that specific person) → trigger a test webhook for each source → verify the Supabase write → check function logs for errors.
 
 ---
 
-## 14. Per-client onboarding (after template is built)
-
-For a new client (after the template works for Property Hussle):
+## 16. Per-client onboarding (after template is built)
 
 | ✅ | Step |
 |---|---|
 | ☐ | Provision new Supabase project for the client |
-| ☐ | Copy template repo: `gh repo create dudley-rgb/<slug>-dashboard --template dudley-rgb/dashboard-template` |
-| ☐ | Run Supabase migrations against the new project |
-| ☐ | Configure `client_settings` in Supabase: `currency`, `is_uk`, `vsl_base_url`, brand colors, threshold overrides if any |
-| ☐ | Add API keys to `Clients OS/<client>/.env` AND to Supabase Edge Function env |
-| ☐ | Configure Typeform → Supabase webhook endpoint URL (for the lead form) |
-| ☐ | Configure Deal Form → Supabase webhook endpoint URL |
-| ☐ | Configure EOD form → Supabase webhook endpoint URL |
-| ☐ | (Out of dashboard scope — done separately by n8n owner) Wire Slack/PandaDoc/Kit/etc. notification workflows in n8n |
-| ☐ | Backfill historical data: run sync jobs with appropriate `since` parameter |
-| ☐ | Create admin user in Supabase auth + add to `team_members` |
-| ☐ | Invite Bailey, Shaun, Dudley as admins |
+| ☐ | Copy template repo |
+| ☐ | Run migrations against the new project |
+| ☐ | Configure `client_settings`: currency, tax-region flag, funnel base URLs, brand colors, threshold overrides if any |
+| ☐ | Add API keys to `Clients OS/<client>/.env` AND to Supabase Edge Function secrets |
+| ☐ | Run the per-provider webhook-registration scripts (§9) |
+| ☐ | Register the scheduled polling jobs actually needed for this client's stack (§8) — don't register a poll for a source the client doesn't use |
+| ☐ | (Out of dashboard scope — done separately) Wire chat/contract/email automation workflows in the automation layer |
+| ☐ | Backfill historical data with the per-source scripts (§9), including the CSV-based partial-lead and pre-dashboard-deal imports if the client has that history |
+| ☐ | Seed the initial team roster + auth users + default tab permissions |
+| ☐ | Decide, per client: does this build need My Dashboard/goal pacing? Split Tests? A separate Onboarding-portal mirror? Failed Payments day one, or deferred? Build only what's needed — see requirements.md §Build Order |
+| ☐ | If a manager-override commission arrangement exists for this client, wire the allow-list check with this client's specific privileged person(s) |
 | ☐ | Vercel deploy + custom domain config |
-| ☐ | Run Playwright smoke test |
+| ☐ | Run the Playwright smoke test for each funnel |
 | ☐ | Sign off "ready to go live" |
 
 ---
 
-## 15. Ongoing maintenance
+## 17. Ongoing maintenance
 
 ### Daily checks
 
-- Vercel deploy status — green?
-- Supabase Edge Function logs — any failures?
-- `webhook_logs` table — any rows with `success=false` in last 24h?
+- Vercel deploy status
+- Edge Function logs — any failures?
+- `webhook_logs` — any rows with `success=false` in the last 24h?
 
 ### Weekly checks
 
-- Reconciliation: spot-check a few payments — does Stripe match Supabase?
+- Reconciliation: spot-check a few payments against the processor's own dashboard
 - Permissions audit: any new team members need their tab access set?
-- Dashboard performance: any slow queries? Add indexes.
+- Dashboard performance: any RPC creeping toward the statement timeout? Consider the `security definer` pattern in §13 before you consider denormalizing.
 
 ### When something breaks
 
 1. Check `webhook_logs` for the failing event
-2. Check Supabase Edge Function logs
+2. Check Edge Function logs
 3. Check Vercel function logs
-4. Check the source system (e.g. Stripe events page) to confirm the event actually happened
-5. If a sync missed an event, manually trigger a backfill: hit the Edge Function's HTTP endpoint with the appropriate `since` parameter
+4. Check the source system's own dashboard to confirm the event actually happened
+5. If a webhook missed an event, re-run the relevant backfill script (§9) with an appropriate date range rather than trying to hand-patch the row
 
 ### When the spec changes
 
-The dashboard requirements.md is the source of truth. When it updates:
-1. Update affected SQL views / migrations
+`requirements.md` is the source of truth. When it updates:
+1. Update affected RPCs/migrations
 2. Update affected components
 3. Update tests
 4. Deploy
-5. Update this BUILD_SOP.md if the build pattern changed
+5. Update this BUILD_SOP.md if the build pattern changed — and if a section of this doc no longer matches what a real client build actually needed, fix it here too. This doc drifted badly out of date once already; don't let it happen again.
 
 ---
 
@@ -1052,26 +1066,36 @@ The dashboard requirements.md is the source of truth. When it updates:
 
 | Pitfall | Avoidance |
 |---|---|
-| Lead duplication when partial → full Typeform | Always upsert on email/phone, never insert |
-| Live call counted twice as both Live and Deal | Resolve state in a single CASE expression — order matters: cancelled > no_show > deal > live |
-| Commission paid on the wrong base for PIM | Always use `net_amount` for PIM, not calculated 0.85 × |
-| VAT calculated on gross instead of net | Order is: Gross → minus fees → ÷ 1.2 |
-| UTM doesn't attach to booking → orphaned attribution | Validate UTMs are present at booking creation; raise loud if missing |
-| Webhook fires but sync job overwrites with stale data | Use updated_at timestamps; only overwrite if poll has newer data |
-| Sync job runs twice and double-counts | Always upsert with unique key constraint |
+| Lead duplication when a partial form submission becomes a full one | Always upsert on email/phone, never insert |
+| Live call counted twice as both Live and Deal | Resolve state in a single CASE expression — order matters: cancelled > no_show > deal > live > upcoming |
+| Show rate dragged down by future/upcoming calls | Denominator is `live + no_shows`, not `booked − cancelled` |
+| Commission paid on the wrong base | `paid_in_full` overrides everything (full gross, no netting); otherwise processor-specific net rules apply; triage-rate only exists for phone setters, never DM setters |
+| Tax calculated on gross instead of net | Order is: Gross → minus fees → ÷1.2 |
+| A booking's own UTM silently overwrites a lead's real attribution | Apply the setter-dedicated-link carve-out — inherit the lead's existing attribution instead |
+| New ad-targeting naming convention silently classified as organic | Use an allowlist of known-organic tags, default everything else to paid |
+| Booking-platform event type silently regenerated, breaking ID-based matching | Build the display-name-matching fallback from day one, don't add it after the first incident |
+| A manual reclassification of ad spend ripples into every other tab | Keep any manual spend adjustment in its own table, read only by the one report that needs it |
+| A `security definer` RPC exposed with no in-body auth check | Never convert to `security definer` without adding the up-front check in the same change — it's a data leak, not just a perf fix |
+| Sync job runs twice and double-counts | Always upsert with a real unique-constraint key, not just app-level "check first" logic |
+| Dead polling-job scaffolding left in the repo, looking live | If you're not registering the cron, delete the function or clearly mark it unused |
+| A "View As"-impersonated closer sees the real admin's own (empty) goal state | Any RPC resolving identity from the session must instead take an explicit, server-authorized target parameter |
 
 ## Appendix B — Glossary
 
 - **Lead** — atomic person record in DB
-- **Booked Call** — a Calendly booking (one lead → many bookings possible)
+- **Booked Call** — a booking-platform booking (one lead → many bookings possible)
 - **Live Call** — a booked call that took place (Deals are a subset of Live)
-- **Deal** — a closed sale, created when Deal Form is submitted
-- **Qualified Lead** — budget ≥ £1K (universal default)
-- **Premium Lead** — budget ≥ £2K (universal default; pixel fires)
+- **Deal** — a closed sale, created when the Deal Form is submitted
+- **Qualified Lead** — budget ≥ a configured threshold (universal default £1K)
+- **Premium Lead** — budget ≥ a configured threshold (universal default £2K; pixel fires)
 - **Lead UTM** — first-touch attribution captured at lead creation
-- **Booking UTM** — captured at booking time, may differ from Lead UTM
-- **Last Click Attribution** — closes attribute to the booking UTM, not lead UTM
-- **VAT** — UK Value Added Tax, 20% (we divide by 1.2 to remove it)
-- **PIM** — PayItMonthly, UK financing partner (15% fee)
-- **Triage** — phone setter calling a lead who already booked, to confirm + qualify
+- **Booking UTM** — captured at booking time, may differ from Lead UTM, with a carve-out for setter-dedicated links
+- **Last Click Attribution** — closes attribute to the booking UTM, not lead UTM, except where a touch carries no UTM data (never blanks prior attribution)
+- **Touchpoint ledger** — append-only log of every real-world lead touch, separate from the mutable "current state" lead record
+- **Setter role: setter vs. triage** — did the setter book the call themselves (full rate), or only qualify/confirm a call the lead booked themselves (reduced rate)?
+- **Paid in full** — a payment with no instalment structure to net against; commission is on full gross
+- **Manager-override commission** — a pool-based commission on a whole group's collective cash, not an individual attribution; gated by an explicit allow-list, not just a role
+- **VAT** — UK Value Added Tax, 20% (divide by 1.2 to remove it)
+- **Triage** — a setter calling a lead who already booked, to confirm/qualify rather than originate the booking
 - **Speed to Lead** — time between lead creation and first contact attempt
+- **Security definer RPC** — a function that bypasses per-row RLS for performance, replacing it with a single up-front auth check inside the function body — use deliberately, only on genuinely hot paths, and never without the in-body check

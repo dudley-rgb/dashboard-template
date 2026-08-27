@@ -3,6 +3,8 @@
 Reusable Vite + React + TS + Supabase scaffold for the dashboards we deploy per done-for-you client. Cloned into `Clients OS/<client>/Dashboard/` when a client wants one.
 
 > **New to this and setting one up yourself?** Start with [`CLAUDE_CODE_SETUP_PROMPT.md`](CLAUDE_CODE_SETUP_PROMPT.md) — paste that prompt into Claude Code and it will walk you through the entire build interactively, step by step. The full written guide it follows is [`SETUP_SOP.md`](SETUP_SOP.md).
+>
+> **Already know this stack and just need the credentials list + a prompt?** Use [`DEV_HANDOFF.md`](DEV_HANDOFF.md) instead — a fill-in-the-blanks credentials checklist plus a single prompt for Claude Code to build the dashboard for you, no hand-holding.
 
 > **Spec:** see [`requirements.md`](requirements.md) (the WHAT) and [`BUILD_SOP.md`](BUILD_SOP.md) (the HOW). The scaffold below implements the foundations from those docs.
 
